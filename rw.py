@@ -3119,6 +3119,7 @@ def _save_excel(jobs: list):
             job["salaryRange"],
         ])
     wb.save(OUTPUT_FILE)
+    export_jobs_csv(jobs)
     log.info(f"Saved {len(jobs)} rows → {OUTPUT_FILE}")
 
 # =============================================================================
@@ -3266,6 +3267,107 @@ def craw():
 
     print(C_HEADER("=" * 72))
 
+
+# ── Jobs CSV for the Gmail add-on (same 22 columns as the Google Sheet) ──────────
+import csv as _csv_mod
+import datetime as _dt_mod
+import logging as _log_mod
+import os as _os_mod
+JOBS_CSV_FILE = "posted_jobs.csv"
+JOBS_CSV_MAX_ROWS = 500          # newest first; older rows drop off
+_CSV_COLS = [
+    ("Job Title", "jobTitle"), ("Job Type", "jobType"),
+    ("Job Qualifications", "jobQualifications"), ("Job Experience", "jobExperience"),
+    ("Job Location", "jobLocation"), ("Job Field", "jobField"),
+    ("Date Posted", "datePosted"), ("Deadline", "deadline"),
+    ("Job Description", "jobDescription"), ("Application", "application"),
+    ("Company URL", "companyUrl"), ("Company Name", "companyName"),
+    ("Company Logo", "companyLogo"), ("Company Industry", "companyIndustry"),
+    ("Company Founded", "companyFounded"), ("Company Type", "companyType"),
+    ("Company Website", "companyWebsite"), ("Company Address", "companyAddress"),
+    ("Company Details", "companyDetails"), ("Job URL", "jobUrl"),
+    ("Estimated Deadline", "estimatedDeadline"), ("Salary Range", "salaryRange"),
+]
+_CSV_URL_COLS = {"Application", "Company URL", "Company Logo", "Company Website", "Job URL"}
+_CSV_EXPORTED = set()
+
+def _csv_clean(value, is_url=False):
+    value = "" if value is None else str(value)
+    fn = globals().get("sanitize_text")
+    if fn:
+        try:
+            return fn(value, is_url=is_url)
+        except TypeError:
+            return fn(value)
+    return value.strip()
+
+def _csv_record(job):
+    rec = {col: _csv_clean(job.get(key, ""), is_url=(col in _CSV_URL_COLS)) for col, key in _CSV_COLS}
+    if not rec["Date Posted"]:
+        rec["Date Posted"] = _dt_mod.datetime.now().strftime("%Y-%m-%d")
+    return rec
+
+def _csv_merge(records):
+    """records: newest first. Merge on top of the existing file, de-duplicate, cap."""
+    cols = [c for c, _ in _CSV_COLS]
+    old = []
+    if _os_mod.path.exists(JOBS_CSV_FILE):
+        with open(JOBS_CSV_FILE, newline="", encoding="utf-8") as fh:
+            old = [{c: (r.get(c) or "") for c in cols} for r in _csv_mod.DictReader(fh)]
+    seen, out = set(), []
+    for r in records + old:
+        k = r["Job URL"] or (r["Job Title"] + "|" + r["Company Name"])
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(r)
+        if len(out) >= JOBS_CSV_MAX_ROWS:
+            break
+    with open(JOBS_CSV_FILE, "w", newline="", encoding="utf-8") as fh:
+        w = _csv_mod.DictWriter(fh, fieldnames=cols)
+        w.writeheader()
+        w.writerows(out)
+
+def append_job_csv(job):
+    """Add one successfully posted job. Never raises."""
+    try:
+        _csv_merge([_csv_record(job)])
+    except Exception as e:
+        _log_mod.getLogger(__name__).warning(f"jobs CSV update failed: {e}")
+
+def _pj_commit_push():
+    """Commit + push the CSV (used by scrape-only scripts). GitHub Actions only. Never raises."""
+    import subprocess, time as _t
+    if _os_mod.environ.get("GITHUB_ACTIONS", "").lower() != "true":
+        return
+    try:
+        def run(*a):
+            return subprocess.run(["git", *a], capture_output=True, text=True, timeout=90)
+        run("config", "user.name", "github-actions[bot]")
+        run("config", "user.email", "github-actions[bot]@users.noreply.github.com")
+        run("add", JOBS_CSV_FILE)
+        if run("diff", "--cached", "--quiet").returncode == 0:
+            return
+        run("commit", "-m", "Update " + JOBS_CSV_FILE + " [skip ci]")
+        for attempt in range(4):
+            run("pull", "--rebase", "--autostash")
+            if run("push").returncode == 0:
+                return
+            _t.sleep(2 + attempt * 2)
+    except Exception as e:
+        _log_mod.getLogger(__name__).warning(f"jobs CSV push failed: {e}")
+
+def export_jobs_csv(jobs):
+    """Scrape-only scripts: export every scraped job (called when the Excel file is saved)."""
+    try:
+        fresh = [j for j in jobs if isinstance(j, dict) and j.get("jobUrl") not in _CSV_EXPORTED]
+        if not fresh:
+            return
+        _csv_merge([_csv_record(j) for j in reversed(fresh)])     # newest first
+        _CSV_EXPORTED.update(j.get("jobUrl") for j in fresh)
+        _pj_commit_push()
+    except Exception as e:
+        _log_mod.getLogger(__name__).warning(f"jobs CSV export failed: {e}")
 
 if __name__ == "__main__":
     craw()
