@@ -5,6 +5,7 @@ import json
 import hashlib
 import logging
 import os
+import subprocess
 from datetime import datetime, timedelta
 from urllib.parse import urlparse, unquote, quote_plus
 
@@ -39,9 +40,9 @@ SHEET_NAME       = "Sheet1"
 DELAY_S          = 2.0
 FETCH_CHAR_LIMIT = 120_000
 
-MAX_PAGES       = 0   # 0 = unlimited
+MAX_PAGES = 0   # 0 = unlimited
 MAX_EMPTY_PAGES = 5
-JOB_LIMIT       = 0   # 0 = no cap
+JOB_LIMIT = 0   # 0 = no cap
 
 OUTPUT_FILE        = "jobs_output.xlsx"
 PROCESSED_IDS_FILE = "processed_jobs.csv"
@@ -663,38 +664,100 @@ def paraphrase_tagline(text: str) -> str:
         return clean
 
 # =============================================================================
-#  DUPLICATE TRACKER
+#  DUPLICATE TRACKER  (now also stores the FULL job details)
 # =============================================================================
 
+# Bookkeeping columns
+_TRACKER_META = ["Job ID", "Status", "Timestamp", "WP ID", "Job Site URL"]
+
+# The 22 standard job columns -> job-dict keys (same order as the Excel/Sheet)
+TRACKER_JOB_FIELDS = [
+    ("Job Title", "jobTitle"), ("Job Type", "jobType"),
+    ("Job Qualifications", "jobQualifications"), ("Job Experience", "jobExperience"),
+    ("Job Location", "jobLocation"), ("Job Field", "jobField"),
+    ("Date Posted", "datePosted"), ("Deadline", "deadline"),
+    ("Job Description", "jobDescription"), ("Application", "application"),
+    ("Company URL", "companyUrl"), ("Company Name", "companyName"),
+    ("Company Logo", "companyLogo"), ("Company Industry", "companyIndustry"),
+    ("Company Founded", "companyFounded"), ("Company Type", "companyType"),
+    ("Company Website", "companyWebsite"), ("Company Address", "companyAddress"),
+    ("Company Details", "companyDetails"), ("Job URL", "jobUrl"),
+    ("Estimated Deadline", "estimatedDeadline"), ("Salary Range", "salaryRange"),
+]
+_TRACKER_URL_COLS = {"Application", "Company URL", "Company Logo",
+                     "Company Website", "Job URL"}
+
+# Extra audit columns (original, un-paraphrased text etc.)
+_TRACKER_EXTRA = [
+    ("Original Title", "originalTitle"),
+    ("Original Description", "originalDesc"),
+    ("Apply Method", "_apply_method"),
+    ("Language", "_lang"),
+]
+
+TRACKER_COLUMNS = (
+    _TRACKER_META
+    + [c for c, _ in TRACKER_JOB_FIELDS]
+    + [c for c, _ in _TRACKER_EXTRA]
+    + ["Short Description"]
+)
+
+def _job_to_tracker_fields(job: dict) -> dict:
+    """Map a scraped job dict to tracker columns. Descriptions are NOT truncated."""
+    out = {}
+    for col, key in TRACKER_JOB_FIELDS + _TRACKER_EXTRA:
+        val = job.get(key, "")
+        out[col] = sanitize_text(val, is_url=(col in _TRACKER_URL_COLS))
+    out["Short Description"] = make_short_description(job.get("jobDescription", ""))
+    if not out.get("Date Posted"):
+        out["Date Posted"] = datetime.now().strftime("%Y-%m-%d")
+    return out
+
+def _read_tracker() -> pd.DataFrame:
+    """Read tracker as strings so mixed/new columns never cause dtype errors."""
+    df = pd.read_csv(PROCESSED_IDS_FILE, dtype=str, keep_default_na=False)
+    for col in TRACKER_COLUMNS:
+        if col not in df.columns:
+            df[col] = ""
+    # Migrate legacy columns from the old tracker layout
+    if "Location" in df.columns:
+        empty = df["Job Location"] == ""
+        df.loc[empty, "Job Location"] = df.loc[empty, "Location"]
+        df = df.drop(columns=["Location"])
+    return df[TRACKER_COLUMNS + [c for c in df.columns if c not in TRACKER_COLUMNS]]
+
 def _init_tracker():
+    """Create the tracker, or migrate an old one by adding the new columns."""
     if not os.path.exists(PROCESSED_IDS_FILE):
-        pd.DataFrame(columns=[
-            "Job ID", "Job URL", "Job Title", "Company Name",
-            "Status", "Timestamp", "WP ID",
-        ]).to_csv(PROCESSED_IDS_FILE, index=False)
+        pd.DataFrame(columns=TRACKER_COLUMNS).to_csv(PROCESSED_IDS_FILE, index=False)
+    else:
+        _read_tracker().to_csv(PROCESSED_IDS_FILE, index=False)
 
 def load_processed_ids() -> tuple:
     _init_tracker()
-    df = pd.read_csv(PROCESSED_IDS_FILE)
+    df = _read_tracker()
     return (
-        set(df["Job ID"].fillna("").astype(str)),
-        set(df.get("Job URL", pd.Series()).fillna("").astype(str)),
+        set(df["Job ID"].astype(str)),
+        set(df["Job URL"].astype(str)),
     )
 
 def _upsert_row(job_id: str, updates: dict):
     _init_tracker()
-    df   = pd.read_csv(PROCESSED_IDS_FILE)
+    df   = _read_tracker()
     mask = df["Job ID"].astype(str) == str(job_id)
     if mask.any():
         for col, val in updates.items():
             if col in df.columns:
-                df.loc[mask, col] = val
+                df.loc[mask, col] = "" if val is None else str(val)
         df.loc[mask, "Timestamp"] = datetime.now().isoformat()
     else:
-        row = {"Job ID": job_id, "Timestamp": datetime.now().isoformat()}
-        row.update(updates)
+        row = {c: "" for c in df.columns}
+        row["Job ID"] = job_id
+        row["Timestamp"] = datetime.now().isoformat()
+        row.update({k: ("" if v is None else str(v)) for k, v in updates.items() if k in row})
         df = pd.concat([df, pd.DataFrame([row])], ignore_index=True)
-    df.to_csv(PROCESSED_IDS_FILE, index=False)
+    # pandas quotes fields containing newlines/commas automatically
+    df.to_csv(PROCESSED_IDS_FILE, index=False, encoding="utf-8")
 
 def make_job_id(job_url: str, title: str = "", company: str = "", idx: int = 0) -> str:
     if job_url:
@@ -709,11 +772,77 @@ def mark_scraped(job_id, job_url, title, company):
 def mark_paraphrased(job_id):
     _upsert_row(job_id, {"Status": "paraphrased"})
 
-def mark_posted(job_id, wp_id, wp_url):
-    _upsert_row(job_id, {"Status": "posted", "WP ID": wp_id})
+SHORT_DESC_LEN = 220
 
-def mark_failed(job_id, reason):
-    _upsert_row(job_id, {"Status": f"failed|{reason}"})
+def make_short_description(text: str, limit: int = SHORT_DESC_LEN) -> str:
+    """~220-char plain-text summary, cut on a word boundary."""
+    text = sanitize_text(text or "")
+    text = re.sub(r"https?://\S+", "", text)
+    text = re.sub(r"[\u2022\*\-]{1,2}\s+", "", text)      # bullets
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) <= limit:
+        return text
+    cut = text[:limit - 1]
+    if " " in cut:
+        cut = cut.rsplit(" ", 1)[0]
+    return cut.rstrip(" ,;:.-") + "\u2026"
+
+def _pretty_job_type(raw: str) -> str:
+    t = JOB_TYPE_MAPPING.get((raw or "").lower().strip(), (raw or "").strip().lower())
+    return t.replace("-", " ").title() if t else ""
+
+def mark_posted(job_id, wp_id, wp_url, job: dict | None = None):
+    # Always store a usable WordPress URL (fallback to ?p=ID)
+    if not wp_url and wp_id and WP_BASE:
+        wp_url = f"{WP_BASE.replace('/wp-json/wp/v2', '')}/?p={wp_id}"
+    updates = {
+        "Status": "posted",
+        "WP ID": wp_id,
+        "Job Site URL": wp_url or "",
+    }
+    if job:
+        updates.update(_job_to_tracker_fields(job))      # full details
+        updates["Job Type"] = _pretty_job_type(job.get("jobType", ""))
+    _upsert_row(job_id, updates)
+
+def mark_failed(job_id, reason, job: dict | None = None):
+    updates = {"Status": f"failed|{reason}"}
+    if job:
+        updates.update(_job_to_tracker_fields(job))      # keep details of failed jobs too
+    _upsert_row(job_id, updates)
+
+# ── Immediate tracker sync to the repo (GitHub Actions only) ────────────────
+# Without this, the CSV only reaches the repo after the whole run finishes.
+# With it, the CSV is committed + pushed right after every posted job.
+GIT_PUSH_TRACKER = os.environ.get("GITHUB_ACTIONS", "").lower() == "true"
+
+def _git(*args, timeout: int = 60):
+    return subprocess.run(["git", *args], capture_output=True, text=True, timeout=timeout)
+
+def push_tracker_now(message: str):
+    """Commit and push the tracker CSV immediately. Never raises."""
+    if not GIT_PUSH_TRACKER:
+        return
+    try:
+        _git("config", "user.name",  "github-actions[bot]")
+        _git("config", "user.email", "github-actions[bot]@users.noreply.github.com")
+        _git("add", PROCESSED_IDS_FILE)
+        if os.path.exists(JOBS_CSV_FILE):
+            _git("add", JOBS_CSV_FILE)
+        if _git("diff", "--cached", "--quiet").returncode == 0:
+            return  # nothing changed
+        _git("commit", "-m", f"{message} [skip ci]")
+        for attempt in range(4):
+            # Rebase first so pushes from other workflows (e.g. Algeria) don't reject ours
+            _git("pull", "--rebase", "--autostash")
+            push = _git("push")
+            if push.returncode == 0:
+                log.info(f"📌 Tracker pushed: {message}")
+                return
+            log.warning(f"Tracker push attempt {attempt+1} failed: {push.stderr.strip()[:200]}")
+            time.sleep(2 + attempt * 2)
+    except Exception as e:
+        log.warning(f"push_tracker_now error: {e}")
 
 # =============================================================================
 #  HELPERS
@@ -965,7 +1094,7 @@ COMMON_EMAIL_TLDS = [
     "com","net","org","gov","edu","info","biz","co",
     "sa","ae","uk","us","in","eg","jo","qa","kw","bh","om","ye","iq","lb","sy",
     "ma","tn","dz","ly","sd","mu","mr","pk","tr","de","fr","it","es","nl","ch",
-    "io","app","tech","online","store","site","me","name","mobi",
+    "io","app","tech","online","store","site","me","name","mobi","rw",
 ]
 _TLD_RE_PART = "|".join(sorted(set(COMMON_EMAIL_TLDS), key=len, reverse=True))
 
@@ -1536,9 +1665,7 @@ def crawl_company_website_deep(website_url: str, job_title: str) -> dict:
                     r"(?:street|st\b|avenue|ave\b|road|rd\b|boulevard|blvd|"
                     r"lane|ln\b|drive|dr\b|way\b|close|court|building|floor|"
                     r"suite|tower|plaza|district|zone|p\.?\s*o\.?\s*box|"
-                    r"kigali|musanze|rubavu|muhanga|huye|rwamagana|"
-                    r"kibuye|kibungo|nyagatare|rusizi|byumba|cyangugu|"
-                    r"gisenyi|ruhengeri|butare|gitarama",
+                    r"kigali|huye|musanze|rwanda)",
                     full_text, re.I)
                 if addr_m:
                     result["address"] = addr_m.group(0).strip()[:250]
@@ -1889,9 +2016,7 @@ def scrape_about_contact_footer(website_url: str) -> dict:
                     r"(?:street|st\b|avenue|ave\b|road|rd\b|boulevard|blvd|"
                     r"lane|ln\b|drive|dr\b|way\b|close|court|building|floor|"
                     r"suite|tower|plaza|district|zone|p\.?\s*o\.?\s*box|"
-                    r"kigali|musanze|rubavu|muhanga|huye|rwamagana|"
-                    r"kibuye|kibungo|nyagatare|rusizi|byumba|cyangugu|"
-                    r"gisenyi|ruhengeri|butare|gitarama",
+                    r"kigali|huye|musanze|rwanda)",
                     full_text, re.I)
                 if addr_m:
                     result["address"] = addr_m.group(0).strip()[:250]
@@ -2587,7 +2712,7 @@ def scrape_job_details(job_url: str, processed_ids: set, processed_urls: set) ->
     if not salary:
         for chip in soup.select(".job-details-jobs-unified-top-card__job-insight"):
             t = chip.get_text(strip=True)
-            if re.search(r"\$|MUR|Rs\.?|SAR|salary|/yr|/hour|per month", t, re.I):
+            if re.search(r"\$|RWF|salary|/yr|/hour|per month", t, re.I):
                 salary = t; break
 
     raw_job_type      = get_job_criteria(soup, "Employment type") or workplace_type
@@ -3119,7 +3244,6 @@ def _save_excel(jobs: list):
             job["salaryRange"],
         ])
     wb.save(OUTPUT_FILE)
-    export_jobs_csv(jobs)
     log.info(f"Saved {len(jobs)} rows → {OUTPUT_FILE}")
 
 # =============================================================================
@@ -3132,7 +3256,7 @@ def craw():
 
     print()
     print(C_HEADER("=" * 72))
-    print(C_HEADER("  LINKEDIN JOB SCRAPER v7 + MISTRAL PARAPHRASE"))
+    print(C_HEADER("  LINKEDIN JOB SCRAPER v7 + MISTRAL PARAPHRASE — RWANDA"))
     print(C_HEADER("=" * 72))
     print(f"  Keywords      : {len(SEARCH_KEYWORDS)}")
     print(f"  Max pages     : {'unlimited' if not MAX_PAGES else MAX_PAGES} per keyword")
@@ -3143,6 +3267,7 @@ def craw():
     print(f"  Logo priority : company-website logo > LinkedIn logo")
     print(f"  Company name  : LinkedIn page > job page > job-card > URL slug > website domain")
     print(f"  Email cleanup : known-TLD truncation (fixes '.comtak' style junk)")
+    print(f"  Tracker file  : {PROCESSED_IDS_FILE} (full job details + descriptions)")
     print(f"  NLP available : {'✅' if _NLP_AVAILABLE else '⚠️  no sentence-transformers / language-tool'}")
     print(f"  Started       : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     print(C_HEADER("=" * 72))
@@ -3191,11 +3316,14 @@ def craw():
                     print(C_BLUE(f"\n  📤 Posting to WordPress …"))
                     wp_id, wp_url = post_job_to_wordpress(job)
                     if wp_id:
-                        mark_posted(job["_jobId"], wp_id, wp_url or "")
+                        mark_posted(job["_jobId"], wp_id, wp_url or "", job)
                         print(C_GREEN(f"  ✅ WP ID={wp_id}  🔗 {wp_url}"))
+                        append_job_csv(job)
+                        push_tracker_now(f"Tracker: posted {job['_jobId']}")
                     else:
-                        mark_failed(job["_jobId"], "wp_post_failed")
+                        mark_failed(job["_jobId"], "wp_post_failed", job)
                         print(C_RED("  ❌ WordPress post failed"))
+                        push_tracker_now(f"Tracker: failed {job['_jobId']}")
             else:
                 print(C_RED("  ✗  No title found / skipped"))
         except Exception as e:
