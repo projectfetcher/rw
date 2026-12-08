@@ -52,7 +52,9 @@ WP_URL      = os.environ.get("WP_BASE_URL", "")
 WP_USER     = os.environ.get("WP_USERNAME", "")
 WP_PASSWORD = os.environ.get("WP_APP_PASSWORD", "")
 INTERNAL_BOT_KEY = os.environ.get("INTERNAL_BOT_KEY", "")
-WP_BASE        = WP_URL.rstrip("/")
+WP_BASE        = WP_URL.strip().rstrip("/")
+if WP_BASE and not WP_BASE.endswith("/wp-json/wp/v2"):
+    WP_BASE += "/wp-json/wp/v2"
 WP_JOBS_URL    = f"{WP_BASE}/job-listings"     # ✅
 WP_COMPANY_URL = f"{WP_BASE}/companies"        # ✅
 WP_MEDIA_URL   = f"{WP_BASE}/media"
@@ -97,6 +99,25 @@ log = logging.getLogger(__name__)
 
 import sys
 _USE_COLOUR = sys.stdout.isatty()
+
+
+def application_contact(value):
+    """Accept an explicit web application link or employer email."""
+    from urllib.parse import unquote, urlsplit
+
+    value = str(value or "").strip()
+    if value.lower().startswith("mailto:"):
+        value = unquote(value[7:].split("?", 1)[0]).strip()
+    if re.fullmatch(r"[\w.!#$%&'*+/=?^`{|}~-]+@[\w.-]+\.[a-zA-Z]{2,}", value):
+        return value
+    try:
+        url = urlsplit(value)
+        if url.scheme in ("http", "https") and url.hostname and "." in url.hostname and not re.search(r"\s", value):
+            return value
+    except ValueError:
+        pass
+    return ""
+
 
 def _c(code, text):
     return f"\033[{code}m{text}\033[0m" if _USE_COLOUR else text
@@ -2946,11 +2967,16 @@ def get_or_create_term(taxonomy_url: str, name: str) -> int | None:
         return None
 
 def post_job_to_wordpress(job: dict) -> tuple:
-    if not WP_USER or not WP_PASSWORD:
+    if not WP_BASE or not WP_USER or not WP_PASSWORD:
         log.warning("WP_USERNAME / WP_APP_PASSWORD not set — skipping WordPress post")
         return None, None
 
     h = _wp_auth_headers()
+
+    job["application"] = application_contact(job.get("application"))
+    if not job["application"]:
+        log.warning("Skipping WordPress publication without an application contact")
+        return None, None
 
     title       = sanitize_text(job.get("jobTitle", ""))
     description = sanitize_text(job.get("jobDescription", ""))
@@ -3335,6 +3361,11 @@ def craw():
         if len(jobs) % 50 == 0 and len(jobs) > 0:
             _save_excel(jobs)
 
+    with open("jobs.csv", "w", newline="", encoding="utf-8") as csv_file:
+        writer = _csv_mod.DictWriter(csv_file, fieldnames=[column for column, _ in _CSV_COLS])
+        writer.writeheader()
+        writer.writerows(_csv_record(job) for job in jobs)
+
     _save_excel(jobs)
 
     mins = round((time.time() - start_time) / 60, 1)
@@ -3431,8 +3462,7 @@ def _csv_clean(value, is_url=False):
 
 def _csv_record(job):
     rec = {col: _csv_clean(job.get(key, ""), is_url=(col in _CSV_URL_COLS)) for col, key in _CSV_COLS}
-    if not rec["Date Posted"]:
-        rec["Date Posted"] = _dt_mod.datetime.now().strftime("%Y-%m-%d")
+    rec["Application"] = application_contact(job.get("application"))
     return rec
 
 def _csv_merge(records):
