@@ -425,6 +425,8 @@ def mistral_generate(prompt: str, max_tokens: int = 400, temperature: float = 0.
     if not MISTRAL_API_KEY:
         log.warning("MISTRAL_API_KEY not set — skipping paraphrase")
         return ""
+    if getattr(mistral_generate, "unavailable", False):
+        return ""
     try:
         response = requests.post(
             MISTRAL_URL,
@@ -440,6 +442,8 @@ def mistral_generate(prompt: str, max_tokens: int = 400, temperature: float = 0.
             },
             timeout=30,
         )
+        if response.status_code in (401, 402, 403, 429):
+            mistral_generate.unavailable = True
         response.raise_for_status()
         return response.json()["choices"][0]["message"]["content"].strip()
     except Exception as e:
@@ -1076,7 +1080,7 @@ def parse_deadline(soup: BeautifulSoup) -> str:
         m = re.search(p, full_text, re.I)
         if m:
             d = try_parse_date(m.group(1))
-            if d and d > now: return d.strftime("%Y-%m-%d")
+            if d: return d.strftime("%Y-%m-%d")
     return ""
 
 def estimate_deadline_from_posted(posted_text: str) -> str:
@@ -2759,6 +2763,9 @@ def scrape_job_details(job_url: str, processed_ids: set, processed_urls: set) ->
     real_deadline      = parse_deadline(soup)
     estimated_deadline = estimate_deadline_from_posted(posted_date) if not real_deadline else ""
     effective_deadline = real_deadline or estimated_deadline
+    if effective_deadline and effective_deadline < datetime.utcnow().date().isoformat():
+        log.info("Skipping expired vacancy")
+        return None
 
     # ── LAYER 1: job-page extraction ─────────────────────────────────────────
     job_page_co = extract_company_from_job_page(html, soup)
@@ -2881,6 +2888,15 @@ def scrape_job_details(job_url: str, processed_ids: set, processed_urls: set) ->
         raw_apply = clean_email(apply_data["email"])
     elif apply_data.get("url") and apply_data.get("method") != "not_found":
         raw_apply = apply_data["url"]
+    if not raw_apply:
+        # Only use explicitly identified application destinations.
+        for anchor in soup.select("a[href]"):
+            label = anchor.get_text(" ", strip=True)
+            if re.fullmatch(r"apply(?: now| here| for this job)?|postuler(?: ici| maintenant)?", label, re.I):
+                candidate = application_contact(blank_if_linkedin(clean_application_link(anchor["href"])))
+                if candidate:
+                    raw_apply = candidate
+                    break
     apply_link = clean_application_link(raw_apply)
 
     # Final safety net — blank any remaining LinkedIn URLs in apply/website
@@ -2905,7 +2921,7 @@ def scrape_job_details(job_url: str, processed_ids: set, processed_urls: set) ->
     # v7: skip the English-oriented paraphrase prompts for predominantly
     # Arabic descriptions — they're kept as-is (now correctly preserved by
     # sanitize_text) and flagged via _lang for manual review/translation.
-    if ENABLE_PARAPHRASE and MISTRAL_API_KEY and desc_lang != "ar":
+    if apply_link and ENABLE_PARAPHRASE and MISTRAL_API_KEY and desc_lang != "ar":
         print(C_BLUE(f"\n  ✍️  Paraphrasing '{title}' ..."))
         paraphrased_title = paraphrase_title(title)
         paraphrased_desc  = paraphrase_description(description)
@@ -3103,6 +3119,9 @@ def post_job_to_wordpress(job: dict) -> tuple:
                               auth=(WP_USER, WP_PASSWORD), timeout=20, verify=False)
             r.raise_for_status()
             post = r.json()
+            if not post.get("id") or post.get("status") != "publish":
+                log.error("WordPress did not confirm publication")
+                return None, None
             log.info(f"✅ Job posted: '{title}' → WP ID {post.get('id')}")
             return post.get("id"), post.get("link")
         except Exception as e:
@@ -3260,6 +3279,9 @@ def _save_excel(jobs: list):
     ws.title = SHEET_NAME
     ws.append(EXCEL_HEADERS)
     for job in jobs:
+        # Strip invalid XML controls only from the Excel copy.
+        job = {k: re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", v)
+               if isinstance(v, str) else v for k, v in job.items()}
         ws.append([
             job["jobTitle"],
             job["jobType"],
@@ -3354,6 +3376,10 @@ def craw():
                     jobs.append(job)
                     print_job_verbose(job, j+1, len(all_job_urls))
 
+                    if not application_contact(job.get("application")):
+                        print("Skipped: no verified application contact")
+                        time.sleep(DELAY_S)
+                        continue
                     print(C_BLUE(f"\n  📤 Posting to WordPress …"))
                     wp_id, wp_url = post_job_to_wordpress(job)
                     if wp_id:
